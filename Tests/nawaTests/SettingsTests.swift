@@ -32,8 +32,8 @@ import Testing
         let names = Set(Settings.all.map(\.environmentName))
         #expect(names == [
             "NAWA_COMPACT_AT", "NAWA_HELPER_MODEL", "NAWA_PRICE", "NAWA_HELPER_PRICE", "NAWA_MAX_BUDGET_USD",
-            "NAWA_FALLBACK_MODEL", "NAWA_EFFORT", "NAWA_STREAM", "NAWA_SKILLS", "NAWA_PROJECT_SKILLS", "NAWA_SESSIONS",
-            "NAWA_SESSIONS_DIR", "NAWA_SESSION_IDLE_MINUTES",
+            "NAWA_FALLBACK_MODEL", "NAWA_EFFORT", "NAWA_MODEL", "NAWA_STREAM", "NAWA_SKILLS", "NAWA_PROJECT_SKILLS",
+            "NAWA_SESSIONS", "NAWA_SESSIONS_DIR", "NAWA_SESSION_IDLE_MINUTES",
         ])
     }
 
@@ -208,5 +208,82 @@ import Testing
         let store = try AgentConfigStore.load(from: location)
 
         #expect(store.settings.isEmpty)
+    }
+
+    @Test func aGlobalSettingReachesEveryDirectoryThatDoesNotOverrideIt() throws {
+        let (directory, location) = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let other = directory.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+
+        let lines = try Settings.command(
+            ["set", "effort", "high"], scope: .global, directory: directory, location: location, environment: [:], inSession: true
+        )
+        #expect(lines.first == "effort = high; takes effect now")
+        #expect(lines.contains { $0.hasPrefix("saved in the global layer: this changes every directory") })
+
+        // The global layer holds it; this directory saved nothing itself.
+        let store = try AgentConfigStore.load(from: location)
+        #expect(store.globalSettings?.loop.effort == "high")
+        #expect(store.settings(for: directory).loop.effort == nil)
+
+        let otherReport = Settings.report(store: store, directory: other, location: location, environment: [:])
+        #expect(otherReport.contains { $0.contains("effort") && $0.contains("high (global)") })
+
+        // A directory that sets its own value wins over it.
+        _ = try Settings.command(["set", "effort", "low"], directory: directory, location: location, environment: [:])
+        let overridden = Settings.report(
+            store: try AgentConfigStore.load(from: location), directory: directory, location: location, environment: [:]
+        )
+        #expect(overridden.contains { $0.contains("effort") && $0.contains("low (saved)") })
+    }
+
+    /// What `/model <id>` runs: the `model` setting, saved for the directory.
+    @Test func theModelSettingRoundTrips() throws {
+        let (directory, location) = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let set = try Settings.command(
+            ["set", "model", "claude-sonnet-4-5"], directory: directory, location: location, environment: [:], inSession: true
+        )
+        #expect(set == ["model = claude-sonnet-4-5; takes effect now"])
+        #expect(try AgentConfigStore.load(from: location).settings(for: directory).loop.model == "claude-sonnet-4-5")
+
+        let get = try Settings.command(["get", "model"], directory: directory, location: location, environment: [:])
+        #expect(get.first?.contains("claude-sonnet-4-5 (saved)") == true)
+
+        let unset = try Settings.command(["unset", "model"], directory: directory, location: location, environment: [:], inSession: true)
+        #expect(unset == ["model back to its default (the provider's); takes effect now"])
+        #expect(try AgentConfigStore.load(from: location).settings(for: directory).loop.model == nil)
+    }
+
+    @Test func unsettingGloballySaysWhenThisDirectoryOverridesIt() throws {
+        let (directory, location) = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        _ = try Settings.command(["set", "effort", "high"], scope: .global, directory: directory, location: location, environment: [:])
+        _ = try Settings.command(["set", "effort", "low"], directory: directory, location: location, environment: [:])
+
+        let lines = try Settings.command(
+            ["unset", "effort"], scope: .global, directory: directory, location: location, environment: [:], inSession: true
+        )
+
+        #expect(lines.first == "effort back to its default (the provider's); takes effect now")
+        #expect(lines.contains { $0.hasPrefix("note: this directory sets effort = low itself") })
+    }
+
+    @Test func theEnvironmentStillWinsOverBothLayers() throws {
+        let directory = URL(fileURLWithPath: "/work/app")
+        var store = AgentConfigStore()
+        store.updateSettings(for: ConfigScope.global, directory: directory) { $0.loop.compactAt = 200_000 }
+        store.updateSettings(for: directory) { $0.loop.effort = "low" }
+
+        #expect(Settings.resolved(for: directory, store: store, environment: [:]).loop.compactAt == 200_000)
+        #expect(Settings.resolved(for: directory, store: store, environment: [:]).loop.effort == "low")
+        #expect(Settings.resolved(for: directory, store: store, environment: ["NAWA_COMPACT_AT": "500k"]).loop.compactAt == 500_000)
+
+        let lines = Settings.report(store: store, directory: directory, location: URL(fileURLWithPath: "/c.json"), environment: [:])
+        #expect(lines.contains { $0.hasPrefix("  compact_at") && $0.contains("200k (global)") })
+        #expect(lines.contains { $0.hasPrefix("  effort") && $0.contains("low (saved)") })
     }
 }

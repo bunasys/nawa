@@ -1,12 +1,14 @@
 import AgentCore
 import Foundation
 
-/// The persisted, per-directory gateway configuration written by `nawa config`.
+/// The persisted gateway configuration written by `nawa config`.
 ///
 /// One file holds the configuration for every project directory the user has
-/// configured. Each directory owns its own `GatewayConfig`, i.e. one or more
-/// providers plus the name of the active one, so a single directory can carry
-/// several provider/model setups and switch between them.
+/// configured, plus a **global layer** (`nawa config --global`) that every
+/// directory without its own uses. Each directory owns its own
+/// `GatewayConfig`, i.e. one or more providers plus the name of the active
+/// one, so a single directory can carry several provider/model setups and
+/// switch between them.
 ///
 /// Default location (first match wins):
 /// 1. `$NAWA_CONFIG_FILE`
@@ -17,6 +19,12 @@ import Foundation
 /// ```json
 /// {
 ///   "version": 1,
+///   "global": {
+///     "activeProvider": "anthropic",
+///     "providers": [
+///       { "name": "anthropic", "api": "anthropic", "baseURL": "https://api.anthropic.com", "apiKey": "env:ANTHROPIC_API_KEY", "model": "claude-sonnet-4-5" }
+///     ]
+///   },
 ///   "directories": {
 ///     "/Users/me/projects/app": {
 ///       "activeProvider": "openai",
@@ -26,6 +34,7 @@ import Foundation
 ///       ]
 ///     }
 ///   },
+///   "globalSettings": { "effort": "high" },
 ///   "settings": {
 ///     "/Users/me/projects/app": { "compact_at": 600000, "helper_model": "gpt-4o-mini", "skills": true }
 ///   }
@@ -44,25 +53,38 @@ public struct AgentConfigStore: Codable, Sendable, Equatable {
     /// which is better than a bump that would stop them reading their
     /// providers at all.
     public var settings: [String: DirectorySettings]
+    /// Providers every directory without its own uses (`nawa config add
+    /// --global`).
+    public var global: GatewayConfig?
+    /// Settings every directory without its own field uses (`nawa config
+    /// set --global`). Added like `settings`, without a version bump.
+    public var globalSettings: DirectorySettings?
 
     public init(
         version: Int = AgentConfigStore.currentVersion,
         directories: [String: GatewayConfig] = [:],
-        settings: [String: DirectorySettings] = [:]
+        settings: [String: DirectorySettings] = [:],
+        global: GatewayConfig? = nil,
+        globalSettings: DirectorySettings? = nil
     ) {
         self.version = version
         self.directories = directories
         self.settings = settings
+        self.global = global
+        self.globalSettings = globalSettings
     }
 
-    private enum CodingKeys: String, CodingKey { case version, directories, settings }
+    private enum CodingKeys: String, CodingKey { case version, directories, settings, global, globalSettings }
 
-    /// Files written before settings existed have no `settings` field.
+    /// Files written before settings (or the global layer) existed have no
+    /// such field.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decode(Int.self, forKey: .version)
         directories = try container.decode([String: GatewayConfig].self, forKey: .directories)
         settings = try container.decodeIfPresent([String: DirectorySettings].self, forKey: .settings) ?? [:]
+        global = try container.decodeIfPresent(GatewayConfig.self, forKey: .global)
+        globalSettings = try container.decodeIfPresent(DirectorySettings.self, forKey: .globalSettings)
     }
 
     // MARK: Location
@@ -178,30 +200,77 @@ public struct AgentConfigStore: Codable, Sendable, Equatable {
 
     // MARK: Per-directory access
 
-    /// The settings saved for `directory` (none set when nothing was saved).
+    /// The settings saved for `directory` alone (none set when nothing was
+    /// saved). What `nawa config settings` shows and what `/config unset`
+    /// empties; sessions run with `resolvedSettings(for:)`.
     public func settings(for directory: URL) -> DirectorySettings {
         settings[Self.key(for: directory)] ?? DirectorySettings()
     }
 
-    /// Change `directory`'s settings in place; a directory left with
-    /// nothing set is removed from the file.
-    public mutating func updateSettings(for directory: URL, _ change: (inout DirectorySettings) -> Void) {
-        let key = Self.key(for: directory)
-        var values = settings[key] ?? DirectorySettings()
-        change(&values)
-        settings[key] = values == DirectorySettings() ? nil : values
+    /// The settings `directory` runs with: its own over the global layer, so
+    /// a directory sets what it needs and inherits the rest. The environment
+    /// still wins over both (`Settings.resolved`).
+    public func resolvedSettings(for directory: URL) -> DirectorySettings {
+        (globalSettings ?? DirectorySettings()).overlaid(by: settings(for: directory))
     }
 
-    /// The gateway configuration for `directory`, if any has been saved.
+    /// Change the settings at `scope` in place; a scope left with nothing set
+    /// is removed from the file.
+    public mutating func updateSettings(for scope: ConfigScope, directory: URL, _ change: (inout DirectorySettings) throws -> Void) rethrows {
+        switch scope.resolve(for: directory) {
+        case .global:
+            var values = globalSettings ?? DirectorySettings()
+            try change(&values)
+            globalSettings = values == DirectorySettings() ? nil : values
+        case .directory(let key):
+            var values = settings[key] ?? DirectorySettings()
+            try change(&values)
+            settings[key] = values == DirectorySettings() ? nil : values
+        }
+    }
+
+    /// Change `directory`'s own settings in place.
+    public mutating func updateSettings(for directory: URL, _ change: (inout DirectorySettings) throws -> Void) rethrows {
+        try updateSettings(for: ConfigScope.directory, directory: directory, change)
+    }
+
+    /// The providers `directory` runs with, if any have been saved for it or
+    /// globally: the directory's own when it saved any, else the global layer
+    /// (see `AgentCLI.gatewayConfig` for where this sits against
+    /// `Gateways.json`).
     public func gatewayConfig(for directory: URL) -> GatewayConfig? {
-        directories[Self.key(for: directory)]
+        directoryConfig(for: directory) ?? globalConfig()
     }
 
-    /// Add (or replace, by name) a provider for `directory`. When `activate`
-    /// is true the provider becomes the directory's active provider.
-    public mutating func addProvider(_ provider: ProviderConfig, for directory: URL, activate: Bool = true) {
+    /// `directory`'s own providers, with the credentials inherited from a
+    /// global provider of the same name; nil when it saved none.
+    public func directoryConfig(for directory: URL) -> GatewayConfig? {
+        guard let own = directories[Self.key(for: directory)], !own.providers.isEmpty else { return nil }
+        return own.inheriting(credentialsFrom: global)
+    }
+
+    /// The global layer's providers; nil when it has none.
+    public func globalConfig() -> GatewayConfig? {
+        guard let global, !global.providers.isEmpty else { return nil }
+        return global
+    }
+
+    /// The providers saved at `scope` alone: a directory's own (credentials
+    /// inherited) or the global layer's, no fallback between them.
+    public func layerConfig(for scope: ConfigScope, directory: URL) -> GatewayConfig? {
+        scope == .global ? globalConfig() : directoryConfig(for: directory)
+    }
+
+    /// Add (or replace, by name) a provider at `scope`. When `activate` is
+    /// true the provider becomes that scope's active provider.
+    public mutating func addProvider(_ provider: ProviderConfig, for scope: ConfigScope, directory: URL, activate: Bool = true) {
+        var config: GatewayConfig
         let key = Self.key(for: directory)
-        var config = directories[key] ?? GatewayConfig()
+        if scope == .global {
+            config = global ?? GatewayConfig()
+        } else {
+            config = directories[key] ?? GatewayConfig()
+        }
         if let index = config.providers.firstIndex(where: { $0.name == provider.name }) {
             config.providers[index] = provider
         } else {
@@ -210,31 +279,145 @@ public struct AgentConfigStore: Codable, Sendable, Equatable {
         if activate || config.activeProvider == nil {
             config.activeProvider = provider.name
         }
-        directories[key] = config
+        if scope == .global {
+            global = config
+        } else {
+            directories[key] = config
+        }
     }
 
-    /// Make the named provider the active one for `directory`.
-    public mutating func activateProvider(named name: String, for directory: URL) throws {
+    /// Add (or replace, by name) a provider for `directory` alone.
+    public mutating func addProvider(_ provider: ProviderConfig, for directory: URL, activate: Bool = true) {
+        addProvider(provider, for: ConfigScope.directory, directory: directory, activate: activate)
+    }
+
+    /// Make the named provider the active one at `scope`.
+    public mutating func activateProvider(named name: String, at scope: ConfigScope, directory: URL) throws {
         let key = Self.key(for: directory)
-        guard var config = directories[key],
-              config.providers.contains(where: { $0.name == name })
-        else { throw AgentConfigStoreError.providerNotFound(name: name, directory: key) }
+        let config = scope == .global ? global : directories[key]
+        guard var config, config.providers.contains(where: { $0.name == name }) else {
+            throw AgentConfigStoreError.providerNotFound(name: name, directory: scope == .global ? ConfigScope.globalName : key)
+        }
         config.activeProvider = name
-        directories[key] = config
+        if scope == .global {
+            global = config
+        } else {
+            directories[key] = config
+        }
     }
 
-    /// Remove the named provider from `directory`. If it was active, the first
-    /// remaining provider becomes active; an emptied directory is dropped.
-    public mutating func removeProvider(named name: String, for directory: URL) throws {
+    /// Make the named provider the active one for `directory` alone.
+    public mutating func activateProvider(named name: String, for directory: URL) throws {
+        try activateProvider(named: name, at: .directory, directory: directory)
+    }
+
+    /// Remove the named provider at `scope`. If it was active, the first
+    /// remaining provider becomes active; a scope left with no providers is
+    /// dropped.
+    public mutating func removeProvider(named name: String, at scope: ConfigScope, directory: URL) throws {
         let key = Self.key(for: directory)
-        guard var config = directories[key],
-              let index = config.providers.firstIndex(where: { $0.name == name })
-        else { throw AgentConfigStoreError.providerNotFound(name: name, directory: key) }
+        let config = scope == .global ? global : directories[key]
+        guard var config, let index = config.providers.firstIndex(where: { $0.name == name }) else {
+            throw AgentConfigStoreError.providerNotFound(name: name, directory: scope == .global ? ConfigScope.globalName : key)
+        }
         config.providers.remove(at: index)
         if config.activeProvider == name {
             config.activeProvider = config.providers.first?.name
         }
-        directories[key] = config.providers.isEmpty ? nil : config
+        if scope == .global {
+            global = config.providers.isEmpty ? nil : config
+        } else {
+            directories[key] = config.providers.isEmpty ? nil : config
+        }
+    }
+
+    /// Remove the named provider from `directory` alone.
+    public mutating func removeProvider(named name: String, for directory: URL) throws {
+        try removeProvider(named: name, at: .directory, directory: directory)
+    }
+}
+
+/// Which layer of the config file a change goes to: the global one that every
+/// directory falls back on, or one directory's own.
+///
+/// `nawa config --global …` and the repl's `/config --global …` reach the
+/// global layer; without `--global` a change goes to the directory, as it
+/// always has. A change to the global layer affects every directory that
+/// doesn't override it, so callers say so in their confirmations.
+public enum ConfigScope: Sendable, Equatable {
+    case directory
+    case global
+
+    /// How the global layer is named in messages.
+    public static let globalName = "the global layer"
+
+    /// The scope `--global` selects, for one word of `nawa config`.
+    public init(global: Bool) {
+        self = global ? .global : .directory
+    }
+
+    /// Itself with `directory` looked up, which is what the store switches on.
+    public func resolve(for directory: URL) -> ResolvedScope {
+        self == .global ? .global : .directory(AgentConfigStore.key(for: directory))
+    }
+}
+
+/// A `ConfigScope` with its directory looked up, so the store can switch on it
+/// without knowing about URLs.
+public enum ResolvedScope: Sendable, Equatable {
+    case directory(String)
+    case global
+}
+
+extension GatewayConfig {
+    /// This (a directory's) config with the credentials a global provider of
+    /// the same name *and endpoint* supplies where this one has none: the API
+    /// key, and the auth that goes with it (workspace, workload identity).
+    /// That is how "the same endpoint, this project's key" is written down
+    /// without duplicating the key.
+    ///
+    /// The endpoint has to match as well as the name: a directory that names
+    /// its provider as casually as the global layer does (both "anthropic")
+    /// must not be handed a key minted for a different host.
+    ///
+    /// Only fields a directory provider left nil are taken: it never loosens
+    /// or replaces what the directory itself set. A global provider it
+    /// doesn't name is not added.
+    public func inheriting(credentialsFrom global: GatewayConfig?) -> GatewayConfig {
+        guard let global, !global.providers.isEmpty else { return self }
+        var resolved = self
+        resolved.providers = providers.map { provider in
+            guard let source = global.providers.first(where: { $0.isSameEndpoint(as: provider) }) else {
+                return provider
+            }
+            var provider = provider
+            provider.apiKey = provider.apiKey ?? source.apiKey
+            provider.workspaceID = provider.workspaceID ?? source.workspaceID
+            provider.workloadIdentity = provider.workloadIdentity ?? source.workloadIdentity
+            return provider
+        }
+        return resolved
+    }
+}
+
+extension ProviderConfig {
+    /// Whether this provider and `other` name the same endpoint: same name,
+    /// same wire API, same base URL. `api: nil` means OpenAI, so it matches a
+    /// provider that says so explicitly; a trailing slash is not a different
+    /// host.
+    func isSameEndpoint(as other: ProviderConfig) -> Bool {
+        name == other.name
+            && (api ?? .openAI) == (other.api ?? .openAI)
+            && baseURL.absoluteString.trimmingTrailingSlashes
+                == other.baseURL.absoluteString.trimmingTrailingSlashes
+    }
+}
+
+extension String {
+    var trimmingTrailingSlashes: String {
+        var trimmed = self
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        return trimmed
     }
 }
 

@@ -22,6 +22,16 @@ public struct ChatSession: Sendable {
     public var configure: (@Sendable ([String]) -> [String])?
     /// Names of the tools the agent can call (`/tools`).
     public var tools: [String]
+    /// What `/model` has to say: the ids the provider advertises, which one
+    /// is in use now, and why there are no ids yet.
+    public var models: @Sendable () -> ModelChoices
+    /// Switches the session's model and returns the line to show; nil goes
+    /// back to the provider's own choice. Nil itself when this session can't
+    /// switch models.
+    public var selectModel: (@Sendable (String?) -> [String])?
+    /// The one line that says what the session is running now, after a
+    /// model or effort change; nil when the session can't tell.
+    public var effortNote: (@Sendable () -> String?)?
     /// The conversation so far, for a resumed session (`repl --resume`):
     /// its last prompts are shown under the header.
     public var history: [Message]
@@ -35,7 +45,10 @@ public struct ChatSession: Sendable {
         reset: @escaping @Sendable () -> Void = {},
         removeDeclinedRequest: @escaping @Sendable () -> Bool = { false },
         liveContextLimit: (@Sendable () -> Int?)? = nil,
-        configure: (@Sendable ([String]) -> [String])? = nil
+        configure: (@Sendable ([String]) -> [String])? = nil,
+        models: (@Sendable () -> ModelChoices)? = nil,
+        selectModel: (@Sendable (String?) -> [String])? = nil,
+        effortNote: (@Sendable () -> String?)? = nil
     ) {
         self.header = header
         self.currentContextLimit = liveContextLimit ?? { contextLimit }
@@ -45,5 +58,25 @@ public struct ChatSession: Sendable {
         self.send = send
         self.reset = reset
         self.removeDeclinedRequest = removeDeclinedRequest
+        self.models = models ?? { ModelChoices(ids: header.model.map { [$0] } ?? [], current: header.model) }
+        self.selectModel = selectModel
+        self.effortNote = effortNote
+    }
+}
+
+/// What `/model` lists: the provider's models, the one in use, and why the
+/// list may be missing (still asking, or the provider wouldn't say).
+public struct ModelChoices: Sendable, Equatable {
+    /// Model ids the provider advertises; empty when there are none to show.
+    public var ids: [String]
+    /// The model in use; nil is the provider's own choice.
+    public var current: String?
+    /// Why `ids` is empty, if it is (`still asking…`, `could not list…`).
+    public var problem: String?
+
+    public init(ids: [String] = [], current: String? = nil, problem: String? = nil) {
+        self.ids = ids
+        self.current = current
+        self.problem = problem
     }
 }

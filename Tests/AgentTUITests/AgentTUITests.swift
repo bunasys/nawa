@@ -513,7 +513,180 @@ func result(_ kind: AgentResultKind = .success, turns: Int = 1, tokens: Int = 0,
     }
 }
 
-// MARK: - Transcript layout
+// MARK: - Markdown
+
+/// The repl draws model replies as the little markdown they are written in.
+/// These check the two things a reader would notice: the markers are gone and
+/// the text still says everything it said, and every row fits its width.
+@Suite struct MarkdownTests {
+    private func texts(_ text: String, width: Int = 60) -> [String] {
+        Markdown.lines(for: text, width: width).map(\.text)
+    }
+
+    @Test func inlineEmphasisBecomesStyleAndLeavesTheTextAlone() {
+        let spans = Markdown.inline("a **bold** and `code` and __also bold__ word")
+        #expect(spans.map(\.text).joined() == "a bold and code and also bold word")
+
+        func style(of text: String) -> Style? {
+            spans.first { $0.text.trimmingCharacters(in: .whitespaces) == text }?.style
+        }
+        #expect(style(of: "bold")?.bold == true)
+        #expect(style(of: "also bold")?.bold == true)
+        #expect(style(of: "code")?.color == .cyan)
+        #expect(style(of: "a")?.bold != true)
+    }
+
+    /// A reply cut off mid-`**` (max tokens, or an interrupt) is common.
+    /// The marker must stay on screen rather than swallowing the text.
+    @Test func anUnclosedMarkerStaysLiteral() {
+        #expect(Markdown.inline("a **unfinished").map(\.text).joined() == "a **unfinished")
+        #expect(Markdown.inline("a `unfinished").map(\.text).joined() == "a `unfinished")
+        #expect(Markdown.inline("**").map(\.text).joined() == "**")
+        // An empty run is not emphasis either.
+        #expect(Markdown.inline("****").map(\.text).joined() == "****")
+    }
+
+    @Test func markersInsideCodeAreNotEmphasis() {
+        let blocks = Markdown.parse("```swift\nlet x = **not bold**\n```")
+        guard case .code(let language, let lines) = blocks.first else {
+            Issue.record("expected a code block, got \(blocks)")
+            return
+        }
+        #expect(language == "swift")
+        #expect(lines == ["let x = **not bold**"])
+    }
+
+    @Test func blocksAreRecognised() {
+        let blocks = Markdown.parse("""
+        # Title
+
+        A paragraph
+        over two rows.
+
+        - one
+          - nested
+        1. first
+        2) second
+        > quoted
+
+        ---
+        """)
+        #expect(blocks.count == 8)
+        guard case .heading(1, let title) = blocks[0] else { Issue.record("heading"); return }
+        #expect(title.map(\.text).joined() == "Title")
+        guard case .paragraph(let rows) = blocks[1] else { Issue.record("paragraph"); return }
+        // A single newline is a line break, not a space.
+        #expect(rows.map { $0.map(\.text).joined() } == ["A paragraph", "over two rows."])
+        guard case .bullet(0, _) = blocks[2] else { Issue.record("bullet"); return }
+        guard case .bullet(1, _) = blocks[3] else { Issue.record("nested bullet"); return }
+        guard case .numbered("1.", 0, _) = blocks[4] else { Issue.record("numbered"); return }
+        guard case .numbered("2)", 0, _) = blocks[5] else { Issue.record("numbered )"); return }
+        guard case .quote = blocks[6] else { Issue.record("quote"); return }
+        guard case .rule = blocks[7] else { Issue.record("rule"); return }
+    }
+
+    @Test func aHeadingNeedsASpaceAndAMarkerNeedsThree() {
+        // `#nawa` is a tag, not a heading; `--` is not a rule.
+        #expect(Markdown.heading("#nawa") == nil)
+        #expect(Markdown.heading("####### seven") == nil)
+        #expect(!Markdown.isRule("--"))
+        #expect(Markdown.isRule("---"))
+        #expect(Markdown.isRule(" *** "))
+    }
+
+    /// A `-` with no space after it is a hyphenated word or a negative
+    /// number, not a list. A year like `2024.` likewise.
+    @Test func listMarkersNeedASpace() {
+        #expect(Markdown.bullet("-n flag", indent: 0) == nil)
+        #expect(Markdown.bullet("- item", indent: 0)?.text == "item")
+        #expect(Markdown.numbered("1.no space", indent: 0) == nil)
+        #expect(Markdown.numbered("1. first", indent: 0)?.text == "first")
+    }
+
+    @Test func fencedCodeIsDimmedAndIndented() {
+        // A blank row inside code is kept: in code it means something.
+        let lines = texts("```\nlet x = 1\n\nlet y = 2\n```")
+        #expect(lines == ["  let x = 1", "   ", "  let y = 2"])
+        let styles = Markdown.lines(for: "```\nlet x = 1\n```", width: 40).flatMap(\.spans).filter { $0.text.contains("let x") }
+        #expect(styles.allSatisfy { $0.style.dim })
+    }
+
+    /// The model writes long lines inside fences (URLs, one-line JSON). Those
+    /// are cut rather than wrapped, or the code stops looking like code.
+    @Test func longCodeRowsAreCutNotWrapped() {
+        let long = String(repeating: "x", count: 400)
+        let lines = Markdown.lines(for: "```\n\(long)\n```", width: 40)
+        let code = lines.filter { $0.text.contains("x") }
+        #expect(code.count == 1)
+        #expect(code[0].width <= 39)
+    }
+
+    @Test func anUnclosedFenceStillRendersItsBody() {
+        let blocks = Markdown.parse("```\nlet x = 1")
+        guard case .code(_, let lines) = blocks.first else { Issue.record("expected code"); return }
+        #expect(lines == ["let x = 1"])
+    }
+
+    /// The contract every layout output keeps: a row never reaches the last
+    /// column, so the terminal never auto-wraps.
+    @Test func noRowEverUsesTheLastColumn() {
+        let text = """
+        ## A heading that is long enough to need wrapping somewhere
+
+        - a bullet with `code` and **bold** words repeated to make it wrap around
+        - another
+
+        ```swift
+        let longValue = "\(String(repeating: "y", count: 300))"
+        ```
+        """
+        for width in [12, 20, 40, 80] {
+            for line in Markdown.lines(for: text, width: width) {
+                #expect(line.width <= width - 1, "width \(width): \(line.text.count) columns")
+            }
+        }
+    }
+
+    @Test func textSurvivesTheRendering() {
+        let text = """
+        ## Summary
+
+        I fixed **three** issues in `AgentConfigStore.swift`.
+
+        - one
+        - two
+        """
+        let rendered = texts(text).joined(separator: "\n")
+        #expect(rendered.contains("Summary"))
+        #expect(rendered.contains("three"))
+        #expect(rendered.contains("AgentConfigStore.swift"))
+        #expect(rendered.contains("one"))
+        #expect(!rendered.contains("**"))
+        #expect(!rendered.contains("`"))
+    }
+
+    /// Nesting stays visible: a nested bullet sits inside its parent, and a
+    /// rule fills the row instead of printing one dash.
+    @Test func nestingAndRulesReadAtAGlance() {
+        let lines = texts("- outer\n  - inner\n\n---")
+        #expect(lines.first == "  • outer")
+        #expect(lines.count > 1 && lines[1] == "    • inner")
+        guard let rule = lines.last else { Issue.record("no rows"); return }
+        #expect(rule.trimmingCharacters(in: .whitespaces).allSatisfy { $0 == "─" })
+        #expect(rule.count == 59)  // one column short of the width, like every row
+    }
+
+    /// The reply's first row carries the `● ` marker; the rest line up under
+    /// its text.
+    @Test func theReplyMarkerStaysOnTheFirstRowOnly() {
+        let layout = Layout(columns: 40)
+        let lines = layout.lines(for: .assistant("one\ntwo"))
+        #expect(lines.map(\.text) == ["● one", "  two"])
+        let heading = layout.lines(for: .assistant("## Title"))
+        #expect(heading.first?.text == "● ## Title")
+    }
+}
+
 
 @Suite struct TranscriptLayoutTests {
     let layout = Layout(columns: 60)
@@ -721,12 +894,53 @@ func result(_ kind: AgentResultKind = .success, turns: Int = 1, tokens: Int = 0,
         #expect(SlashCommand("/config set stream off") == .config(["set", "stream", "off"]))
         #expect(SlashCommand("/effort") == .effort([]))
         #expect(SlashCommand("/Effort high") == .effort(["high"]))
+        #expect(SlashCommand("/model") == .model([]))
+        #expect(SlashCommand("/model claude-sonnet-4-5") == .model(["claude-sonnet-4-5"]))
         #expect(SlashCommand("/help\n") == .help)
         #expect(SlashCommand("/clear\nthen explain the parser") == nil)
         #expect(SlashCommand("/frobnicate") == .unknown("/frobnicate"))
         #expect(SlashCommand("fix /help") == nil)
         #expect(SlashCommand("/usr/bin/env is missing") == nil)
         #expect(SlashCommand("/") == nil)
+    }
+
+    /// `/model` marks the one in use, and switches with an id.
+    @Test func modelListsAndSwitches() {
+        final class Picked: @unchecked Sendable { var values: [String?] = [] }
+        let picked = Picked()
+        let session = ChatSession(
+            header: SessionHeader(model: "b", directory: "~"),
+            send: { _ in AsyncThrowingStream { $0.finish() } },
+            models: { ModelChoices(ids: ["a", "b"], current: "b") },
+            selectModel: { picked.values.append($0); return ["· model: \($0 ?? "the provider's choice")"] }
+        )
+
+        let list: [Block] = SlashCommand.model([]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(list.first == .note("  a"))
+        #expect(list.dropFirst().first == .note("* b"))
+
+        let switched: [Block] = SlashCommand.model(["c"]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(switched == [.note("· model: c")])
+        let back: [Block] = SlashCommand.model(["default"]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(back == [.note("· model: the provider's choice")])
+        #expect(picked.values == ["c", nil])
+    }
+
+    @Test func modelSaysWhyThereIsNoList() {
+        let session = ChatSession(
+            header: SessionHeader(model: "b", directory: "~"),
+            send: { _ in AsyncThrowingStream { $0.finish() } },
+            models: { ModelChoices(current: "b", problem: "still asking the provider for its models") },
+            selectModel: { _ in [] }
+        )
+        let blocks = SlashCommand.model([]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(blocks == [.note("still asking the provider for its models"), .note("now: b")])
+    }
+
+    @Test func modelWithoutASelectHookSaysSo() {
+        let session = ChatSession(header: SessionHeader(directory: "~"), send: { _ in AsyncThrowingStream { $0.finish() } })
+        let blocks = SlashCommand.model(["x"]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(blocks == [.note("this session can't switch models")])
     }
 
     @Test func clearResetsTheSessionUnlessARunIsBusy() {

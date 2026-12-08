@@ -239,6 +239,26 @@ struct LoopSettingsTests {
         let options = LoopOptions().applying(LoopSettings(compactAt: 200_000))
         #expect(options.compaction?.atContextTokens == 200_000)
     }
+
+    /// A pinned model goes on every request; nil leaves the provider's own
+    /// choice, exactly as before the setting existed.
+    @Test
+    func theModelSettingReachesEveryRequest() async throws {
+        let model = ScriptedModel(responses: [
+            ModelResponse(message: Message(role: .assistant, text: "one"), finishReason: .endTurn),
+            ModelResponse(message: Message(role: .assistant, text: "two"), finishReason: .endTurn),
+        ])
+        let loop = AgentLoop(gateway: model, tools: ToolRegistry([EchoTool()]))
+        loop.model = "pinned-1"
+
+        for try await _ in loop.run(prompt: "go") {}
+        loop.model = nil
+        for try await _ in loop.run(prompt: "again") {}
+
+        #expect(model.requests.map(\.model) == ["pinned-1", nil])
+        // The setting is the program's to apply, not `LoopOptions`'s.
+        #expect(LoopOptions().applying(LoopSettings(model: "pinned-1")).maxTurns == LoopOptions().maxTurns)
+    }
 }
 
 struct FirstPrinciplesTests {

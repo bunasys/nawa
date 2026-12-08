@@ -447,7 +447,8 @@ struct AgentCLI {
     /// The providers a session in `directory` uses. Precedence:
     /// 1. `NAWA_GATEWAY_URL` / `NAWA_GATEWAY_API_KEY` / `NAWA_MODEL` env vars (explicit override);
     ///    `NAWA_GATEWAY_API=anthropic` switches it from the OpenAI wire API to Anthropic's.
-    /// 2. The per-directory configuration saved by `nawa config` for `directory`.
+    /// 2. The configuration saved by `nawa config` for `directory`, else the
+    ///    global layer it shares with every other directory.
     /// 3. `NAWA_GATEWAY_CONFIG` or a `Gateways.json` in `directory`.
     /// 4. The API's own endpoint (`NAWA_GATEWAY_API`, OpenAI by default) with
     ///    `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
@@ -459,14 +460,21 @@ struct AgentCLI {
             return try environmentGatewayConfig(baseURL: baseURL, environment: environment)
         }
 
+        // A directory that saved providers is the only thing that narrows the
+        // scope, so it is asked first: a `Gateways.json` or a bare
+        // `OPENAI_API_KEY` beside it must not displace it.
         let store = try AgentConfigStore.load(from: AgentConfigStore.defaultLocation(environment: environment))
-        if let config = store.gatewayConfig(for: directory), !config.providers.isEmpty {
+        if let config = store.directoryConfig(for: directory) {
             return config.withEnvironmentDefaults(environment)
         }
 
         let fileConfig = try GatewayConfig.loadFromEnvironmentOrFile(directory: directory, environment: environment)
         if !fileConfig.providers.isEmpty {
             return fileConfig.withEnvironmentDefaults(environment)
+        }
+
+        if let config = store.globalConfig() {
+            return config.withEnvironmentDefaults(environment)
         }
 
         return try environmentGatewayConfig(baseURL: nil, environment: environment)
@@ -514,6 +522,8 @@ struct AgentCLI {
             var options: LoopOptions
             var prompt: SystemPrompt
             var tools: ToolRegistry
+            /// The `model` setting: nil is the provider's own choice.
+            var model: String?
         }
         // What a new conversation starts with. Read again on `/clear`, so
         // settings that change the system prompt (skills) apply then.
@@ -523,7 +533,8 @@ struct AgentCLI {
             return Conversation(
                 options: defaultLoopOptions(settings: settings.loop),
                 prompt: prompt,
-                tools: ToolRegistry(builtInTools(workingDirectory: directory) + prompt.tools)
+                tools: ToolRegistry(builtInTools(workingDirectory: directory) + prompt.tools),
+                model: settings.loop.model
             )
         }
         // No turn cap, like Claude Code: the loop check (LoopOptions.loopCheckAfterTurns)
@@ -531,7 +542,7 @@ struct AgentCLI {
         @Sendable func makeLoop() -> AgentLoop {
             let sessionID = UUID().uuidString
             let conversation = conversationSettings()
-            return AgentLoop(
+            let loop = AgentLoop(
                 gateway: gateway,
                 tools: conversation.tools,
                 systemPrompt: conversation.prompt.text,
@@ -540,6 +551,8 @@ struct AgentCLI {
                 sessionID: sessionID,
                 journal: sessions.map { journal(at: $0.newJournalURL(sessionID: sessionID), mode: "repl") }
             )
+            loop.model = conversation.model
+            return loop
         }
         let start = conversationSettings()
         let firstLoop: AgentLoop
@@ -552,15 +565,31 @@ struct AgentCLI {
                 options: start.options,
                 journal: resume.journal
             )
+            // A resumed conversation goes on with the model it was on.
+            firstLoop.model = resume.state.model ?? start.model
         } else {
             firstLoop = makeLoop()
         }
         // `/clear` swaps in a fresh loop: a new conversation, same tools.
         let loop = Mutex(firstLoop)
+        /// The note line `/model` and `/effort` print after a change.
+        @Sendable func note() -> String {
+            runningNote(
+                model: loop.withLock { $0 }.model,
+                providerModel: gateway.activeProvider?.model,
+                effort: Settings.resolved(for: directory).loop.effort
+            )
+        }
+        // What the provider advertises, for `/model`: fetched once in the
+        // background so `/model` answers without blocking the chat.
+        let models = ModelList(gateway: gateway)
+        Task { await models.fetch() }
         let session = ChatSession(
             header: SessionHeader(
                 provider: gateway.activeProvider?.name,
-                model: gateway.activeProvider?.model,
+                // What the session will actually ask for: the `model` setting
+                // when one is saved, else the provider's own.
+                model: firstLoop.model ?? gateway.activeProvider?.model,
                 directory: displayPath(directory),
                 instructionsFile: start.prompt.instructions?.nearest.lastPathComponent,
                 skillCount: start.prompt.skills.skills.count
@@ -572,19 +601,68 @@ struct AgentCLI {
             removeDeclinedRequest: { loop.withLock { $0 }.removeDeclinedRequest() },
             liveContextLimit: { loop.withLock { $0 }.options.compaction?.atContextTokens },
             configure: { arguments in
+                let (words, scope) = ConfigCommand.splitScope(arguments)
                 let lines: [String]
                 do {
-                    lines = try Settings.command(arguments, directory: directory, inSession: true)
+                    lines = try Settings.command(words, scope: scope, directory: directory, inSession: true)
                 } catch {
                     return [message(for: error)]
                 }
-                // Apply what takes effect now to the running conversation.
-                let options = defaultLoopOptions(settings: Settings.resolved(for: directory).loop)
-                loop.withLock { $0 }.options = options
+                // Apply what takes effect now to the running conversation. Only
+                // a change to `model` itself may move the loop's model: `/model`
+                // sets it directly, and letting an unrelated `/effort` re-read
+                // the setting would undo that (and, with NAWA_MODEL set, revert
+                // to the environment's value on any config change).
+                let settings = Settings.resolved(for: directory)
+                loop.withLock { $0 }.options = defaultLoopOptions(settings: settings.loop)
+                if Self.targetsModel(words) {
+                    loop.withLock { $0 }.model = settings.loop.model
+                }
                 return lines
-            }
+            },
+            models: {
+                let current = loop.withLock { $0 }.model ?? gateway.activeProvider?.model
+                return ModelChoices(ids: models.ids, current: current, problem: models.problem)
+            },
+            selectModel: { model in
+                selectModel(model, directory: directory, loop: loop.withLock { $0 }, gateway: gateway)
+            },
+            effortNote: { note() }
         )
         try await ChatApp.run(session, mode: mode, maxTurns: start.options.maxTurns)
+    }
+
+    /// Whether these `/config` words change the `model` setting — the only
+    /// case where the running loop's model follows a config change.
+    static func targetsModel(_ words: [String]) -> Bool {
+        guard let verb = words.first, verb == "set" || verb == "unset" else { return false }
+        return words.dropFirst().first == "model"
+    }
+
+    /// `/model <id>` saves the `model` setting for `directory` (so it survives
+    /// `/clear` and the next session there), applies it to the running loop at
+    /// once, and returns the note line. nil is `/model default`: back to the
+    /// provider's own choice.
+    static func selectModel(
+        _ model: String?,
+        directory: URL,
+        loop: AgentLoop,
+        gateway: Gateway,
+        location: URL = AgentConfigStore.defaultLocation()
+    ) -> [String] {
+        do {
+            let words = model.map { ["set", "model", $0] } ?? ["unset", "model"]
+            _ = try Settings.command(words, directory: directory, location: location, inSession: true)
+        } catch {
+            return ["· model: \(message(for: error))"]
+        }
+        loop.model = model
+        let store = (try? AgentConfigStore.load(from: location)) ?? AgentConfigStore()
+        return [runningNote(
+            model: model,
+            providerModel: gateway.activeProvider?.model,
+            effort: Settings.resolved(for: directory, store: store).loop.effort
+        )]
     }
 
     /// `~/src/nawa` for a directory under the home directory.
@@ -595,6 +673,58 @@ struct AgentCLI {
         if path.hasPrefix(home + "/") { return "~" + path.dropFirst(home.count) }
         return path
     }
+}
+
+/// The model ids the provider advertises, for the repl's `/model`.
+///
+/// Fetched once in the background when the chat starts, so `/model` answers
+/// without making the user wait on the network: the list is a convenience,
+/// and typing an id the provider didn't list still works.
+final class ModelList: Sendable {
+    enum State: Sendable {
+        case fetching
+        case listed([String])
+        case failed(String)
+    }
+
+    private let state: Mutex<State> = Mutex(.fetching)
+    private let gateway: Gateway
+
+    init(gateway: Gateway) {
+        self.gateway = gateway
+    }
+
+    func fetch() async {
+        do {
+            let ids = try await gateway.listModels().map(\.id).sorted()
+            state.withLock { $0 = .listed(ids) }
+        } catch {
+            state.withLock { $0 = .failed(String(describing: error)) }
+        }
+    }
+
+    /// The ids, for `/model`; empty until fetched.
+    var ids: [String] {
+        state.withLock { if case .listed(let ids) = $0 { return ids } else { return [] } }
+    }
+
+    /// What `/model` says when there is no list to show.
+    var problem: String? {
+        state.withLock {
+            switch $0 {
+            case .fetching: "still asking the provider for its models; try /model again in a moment"
+            case .failed(let reason): "could not list models: \(reason)"
+            case .listed: nil
+            }
+        }
+    }
+}
+
+/// The one line that says what a repl session is running now, after `/model`
+/// or `/effort` changed it: the header is written once and not redrawn, so
+/// this is what tells the user what the next turn will use.
+func runningNote(model: String?, providerModel: String?, effort: String?) -> String {
+    "· model: \(model ?? providerModel ?? "the provider's choice") · effort: \(effort ?? "the provider's")"
 }
 
 /// One gateway per directory for as long as the process runs, so ACP
