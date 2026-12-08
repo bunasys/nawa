@@ -71,7 +71,8 @@ the presentation layer.
 - Tool permission prompts. The loop has no approval step yet. When one is
   added, the live region is where its prompt goes.
 - Markdown rendering beyond the basics: code fences dimmed and indented,
-  `**bold**`, and headings in bold. No syntax highlighting.
+  `**bold**`, and headings in bold. No syntax highlighting. (The basics
+  themselves landed later — see [0008](0008-markdown-in-the-repl.md).)
 - Model or provider switching inside the UI. `nawa config use` already
   does this.
 - Windows consoles.

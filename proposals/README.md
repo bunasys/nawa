@@ -42,3 +42,4 @@ module, domain types in `AgentCore`, transports that only speak
 | [0005](0005-session-journal.md) | Session journal: durable sessions for analysis and resume | Implemented (steps 1–5; step 6 is in the Hafez repo) |
 | [0006](0006-skills-and-system-prompt.md) | Skills, a default system prompt, and smaller tool output | Implemented |
 | [0007](0007-global-config-and-model-switching.md) | Global configuration by default, and switching model in the repl | Implemented |
+| [0008](0008-markdown-in-the-repl.md) | Markdown in the repl | Implemented |

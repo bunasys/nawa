@@ -173,7 +173,19 @@ thing well), Predictable, Idiomatic, Domain-Based, plus Locality of Behavior.
   the turn commits whole, after a `· thought for Ns` note); `Layout` / `TranscriptLayout` turn them
   into `StyledLine`s for a width (display-width wrapping, never the last
   column, agent text sanitized of control characters); `ToolDisplay` has
-  the one-line tool labels and result summaries. `ChatApp.run` picks the
+  the one-line tool labels and result summaries. Model replies are drawn by
+  `Markdown.swift` (`TranscriptLayout.markdown`): headings bold with `#`/`##`
+  kept, `**bold**`/`__bold__` bold, `` `code` `` cyan, fences dimmed and
+  indented with their rows cut rather than wrapped, list markers and quotes
+  marked, `---` drawn across the row. Parsing, presentation and layout are
+  separate so each is testable, and everything is one linear pass:
+  unclosed `**` or an unclosed fence still reads, because replies get cut
+  off at `max_tokens` all the time. Text inside a fence is never styled.
+  A single newline is a line break, not markdown's soft space — that is how
+  models write. Wrapping keeps a bullet's continuation under its text, and
+  a word wider than the row is split so no row can reach the last column.
+  Replies only: prompts stay bold plain text, and tool output keeps its
+  own dim styling. `ChatApp.run` picks the
   UI: `InlineChat` on a terminal, `PlainChat` otherwise (or `--plain`).
   `InlineChat` is one main-actor loop over keys, run events, ticks and
   resizes; Enter during a run queues, Esc / Ctrl-C interrupt (ending the

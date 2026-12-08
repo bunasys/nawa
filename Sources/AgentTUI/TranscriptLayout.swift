@@ -39,7 +39,7 @@ extension Layout {
         case .prompt(let text):
             return [StyledLine()] + paragraph(text, style: .bold, prefix: StyledSpan("› ", Style(bold: true, color: .cyan)))
         case .assistant(let text):
-            return paragraph(text, prefix: StyledSpan("● ", .bold))
+            return markdown(text, prefix: StyledSpan("● ", .bold))
         case .tool(let tool):
             return lines(for: tool)
         case .note(let text):
@@ -73,6 +73,26 @@ extension Layout {
         }
         let detail = row(label.detail, style: .dim, prefix: StyledSpan(String(repeating: " ", count: used + 2)))
         return StyledLine([pad, marker, name, StyledSpan("  ")] + detail.spans.dropFirst())
+    }
+
+    /// The model's reply as markdown, with `● ` before its first row and the
+    /// rows that follow lined up under the text (`● ## Title`).
+    public func markdown(_ text: String, prefix: StyledSpan) -> [StyledLine] {
+        let prefixWidth = TextWidth.of(prefix.text)
+        let body = Markdown.lines(for: Layout.sanitize(text), width: max(width - prefixWidth, 2))
+        guard let first = body.first else { return [StyledLine([prefix])] }
+        let indent = String(repeating: " ", count: prefixWidth)
+        var lines = [StyledLine([prefix] + first.spans)]
+        for line in body.dropFirst() {
+            if line.spans.isEmpty {
+                lines.append(line)
+            } else if prefixWidth > 0 {
+                lines.append(StyledLine([StyledSpan(indent)] + line.spans))
+            } else {
+                lines.append(line)
+            }
+        }
+        return lines
     }
 
     /// The sub-agent's model and steps, under its `task` call. While it
