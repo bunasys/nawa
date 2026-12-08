@@ -15,6 +15,8 @@ public enum SlashCommand: Sendable, Hashable {
     /// `/effort`, `/effort high`, `/effort default`: a shortcut for the
     /// `effort` setting.
     case effort([String])
+    /// `/model`, `/model <id>`, `/model default`: the model to talk to.
+    case model([String])
     case exit
     /// `/name` that isn't a command.
     case unknown(String)
@@ -29,6 +31,7 @@ public enum SlashCommand: Sendable, Hashable {
         (.cost, "/cost", "tokens and cost so far"),
         (.tools, "/tools", "the tools the agent can use"),
         (.config([]), "/config", "list settings; /config set <key> <value>, /config unset <key>"),
+        (.model([]), "/model", "list the provider's models; /model <id>, /model default"),
         (.effort([]), "/effort", "how hard the model thinks: /effort high, /effort default"),
         (.exit, "/exit", "quit (also ctrl-d)"),
     ]
@@ -49,6 +52,9 @@ public enum SlashCommand: Sendable, Hashable {
             return
         case "/effort":
             self = .effort(arguments)
+            return
+        case "/model":
+            self = .model(arguments)
             return
         default:
             break
@@ -98,7 +104,15 @@ public enum SlashCommand: Sendable, Hashable {
             guard let configure = session.configure else {
                 return ([.warning("this session has no settings to change")], .none)
             }
-            return (configure(Self.effortConfigArguments(arguments)).map(Block.note), .none)
+            var lines = configure(Self.effortConfigArguments(arguments))
+            // `get` already reports the value; a change says what is in
+            // effect now, the way `/model` does.
+            if arguments.first != nil, let note = session.effortNote?() {
+                lines.append(note)
+            }
+            return (lines.map(Block.note), .none)
+        case .model(let arguments):
+            return (Self.model(arguments, session: session).map(Block.note), .none)
         case .exit:
             return ([], .quit)
         case .unknown(let name):
@@ -115,6 +129,26 @@ public enum SlashCommand: Sendable, Hashable {
         let backToDefault = arguments.count == 1 && ["default", "unset"].contains(level.lowercased())
         if backToDefault { return ["unset", "effort"] }
         return ["set", "effort"] + arguments
+    }
+
+    /// `/model`: what the provider offers, with the model in use marked;
+    /// `/model <id>` switches; `/model default` goes back to the provider's
+    /// own choice.
+    static func model(_ arguments: [String], session: ChatSession) -> [String] {
+        guard let select = session.selectModel else {
+            return ["this session can't switch models"]
+        }
+        guard let name = arguments.first else {
+            let choices = session.models()
+            guard !choices.ids.isEmpty else {
+                let problem = choices.problem ?? "the provider lists no models; /model <id> sets one by hand"
+                return [problem] + (choices.current.map { ["now: \($0)"] } ?? [])
+            }
+            return choices.ids.map { $0 == choices.current ? "* \($0)" : "  \($0)" }
+                + ["/model <id> switches; /model default goes back to the provider's choice"]
+        }
+        let backToDefault = arguments.count == 1 && ["default", "unset"].contains(name.lowercased())
+        return select(backToDefault ? nil : arguments.joined(separator: " "))
     }
 
     /// `12.4k tokens: 2.1k input, 9.8k cached, 500 output · $0.012 · context 9%`.

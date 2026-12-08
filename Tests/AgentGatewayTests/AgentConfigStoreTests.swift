@@ -137,6 +137,134 @@ struct AgentConfigStoreTests {
     }
 }
 
+@Suite struct GlobalLayerTests {
+    private func directory() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("global-layer-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func provider(_ name: String, key: String? = "k", model: String? = nil) -> ProviderConfig {
+        ProviderConfig(name: name, baseURL: URL(string: "https://\(name).example.com/v1")!, apiKey: key, model: model)
+    }
+
+    @Test func aDirectoryWithoutProvidersUsesTheGlobalOnes() throws {
+        let dir = try directory()
+        var store = AgentConfigStore()
+        store.addProvider(provider("anthropic", model: "claude-sonnet-4-5"), for: ConfigScope.global, directory: dir)
+
+        let config = try #require(store.gatewayConfig(for: dir))
+        #expect(config.providers.map(\.name) == ["anthropic"])
+        #expect(config.activeProvider == "anthropic")
+        #expect(config.providers[0].model == "claude-sonnet-4-5")
+
+        // Its own providers replace the global layer whole, not per provider.
+        store.addProvider(provider("ollama", key: nil, model: "llama3.2"), for: dir)
+        let own = try #require(store.gatewayConfig(for: dir))
+        #expect(own.providers.map(\.name) == ["ollama"])
+        #expect(own.activeProvider == "ollama")
+    }
+
+    @Test func aDirectoryProviderWithoutAKeyTakesTheGlobalProvidersKey() throws {
+        let dir = try directory()
+        var store = AgentConfigStore()
+        store.addProvider(provider("openai", key: "env:WORK_KEY", model: "gpt-4o"), for: ConfigScope.global, directory: dir)
+        // Same endpoint in this project, its own model: the key is inherited.
+        store.addProvider(provider("openai", key: nil, model: "gpt-4o-mini"), for: dir)
+
+        let config = try #require(store.gatewayConfig(for: dir))
+        #expect(config.providers[0].apiKey == "env:WORK_KEY")
+        #expect(config.providers[0].model == "gpt-4o-mini")
+
+        // A key of its own wins.
+        store.addProvider(provider("openai", key: "env:PROJECT_KEY"), for: dir)
+        let overridden = try #require(store.gatewayConfig(for: dir))
+        #expect(overridden.providers[0].apiKey == "env:PROJECT_KEY")
+        // ... and its nil model does not become the global one's: providers
+        // are the directory's, only the key is inherited.
+        #expect(overridden.providers[0].model == nil)
+    }
+
+    @Test func inheritanceTakesOnlyTheAuthTheDirectoryLeftEmpty() throws {
+        var global = GatewayConfig()
+        global.providers = [ProviderConfig(
+            name: "a", api: .anthropic, baseURL: URL(string: "https://api.anthropic.com")!,
+            apiKey: "env:KEY", workspaceID: "wrkspc_1", serverFallbacks: true
+        )]
+        var own = GatewayConfig()
+        own.providers = [ProviderConfig(name: "a", api: .anthropic, baseURL: URL(string: "https://api.anthropic.com")!)]
+        own.providers.append(ProviderConfig(name: "b", baseURL: URL(string: "https://b.example.com/v1")!))
+
+        let resolved = own.inheriting(credentialsFrom: global)
+        #expect(resolved.providers[0].apiKey == "env:KEY")
+        #expect(resolved.providers[0].workspaceID == "wrkspc_1")
+        // Settings that aren't auth stay the directory's.
+        #expect(resolved.providers[0].serverFallbacks == nil)
+        // A provider the global layer doesn't have is untouched, not added to.
+        #expect(resolved.providers.count == 2)
+        #expect(resolved.providers[1].apiKey == nil)
+    }
+
+    @Test func settingsAreTheDirectorysOverTheGlobalLayers() throws {
+        let dir = try directory()
+        let other = try directory()
+        var store = AgentConfigStore()
+        store.updateSettings(for: ConfigScope.global, directory: dir) {
+            $0.loop.effort = "high"
+            $0.loop.compactAt = 200_000
+            $0.sessions = false
+        }
+        store.updateSettings(for: dir) { $0.loop.compactAt = 300_000 }
+
+        let resolved = store.resolvedSettings(for: dir)
+        #expect(resolved.loop.effort == "high")
+        #expect(resolved.loop.compactAt == 300_000)
+        #expect(resolved.sessions == false)
+
+        // What the directory saved itself is what `unset` empties.
+        #expect(store.settings(for: dir).loop.effort == nil)
+        // Another directory inherits everything.
+        #expect(store.resolvedSettings(for: other).loop.compactAt == 200_000)
+    }
+
+    @Test func removingEverythingAtAScopeDropsIt() throws {
+        let dir = try directory()
+        var store = AgentConfigStore()
+        store.addProvider(provider("a"), for: ConfigScope.global, directory: dir)
+        store.updateSettings(for: ConfigScope.global, directory: dir) { $0.loop.effort = "low" }
+
+        try store.removeProvider(named: "a", at: ConfigScope.global, directory: dir)
+        store.updateSettings(for: ConfigScope.global, directory: dir) { $0.loop.effort = nil }
+
+        #expect(store.global == nil)
+        #expect(store.globalSettings == nil)
+        #expect(store.gatewayConfig(for: dir) == nil)
+    }
+
+    @Test func errorsNameTheGlobalLayer() throws {
+        let dir = try directory()
+        var store = AgentConfigStore()
+        #expect(throws: AgentConfigStoreError.self) {
+            try store.activateProvider(named: "nope", at: ConfigScope.global, directory: dir)
+        }
+        #expect(throws: AgentConfigStoreError.self) {
+            try store.removeProvider(named: "nope", at: ConfigScope.global, directory: dir)
+        }
+    }
+
+    @Test func oldFilesLoadWithoutTheGlobalLayer() throws {
+        let file = try directory().appendingPathComponent("config.json")
+        let old = """
+            {"version":1,"directories":{"/p":{"providers":[{"name":"a","baseURL":"https://a.example.com/v1"}]}}}
+            """
+        try Data(old.utf8).write(to: file)
+        let store = try AgentConfigStore.load(from: file)
+        #expect(store.global == nil)
+        #expect(store.globalSettings == nil)
+        #expect(store.gatewayConfig(for: URL(fileURLWithPath: "/p"))?.providers.first?.name == "a")
+    }
+}
+
 @Suite struct DirectorySettingsTests {
     /// The file keeps the loop's fields beside the CLI's, under the contract's names.
     @Test func savesFlatSnakeCaseFields() throws {

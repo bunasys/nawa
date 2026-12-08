@@ -721,12 +721,53 @@ func result(_ kind: AgentResultKind = .success, turns: Int = 1, tokens: Int = 0,
         #expect(SlashCommand("/config set stream off") == .config(["set", "stream", "off"]))
         #expect(SlashCommand("/effort") == .effort([]))
         #expect(SlashCommand("/Effort high") == .effort(["high"]))
+        #expect(SlashCommand("/model") == .model([]))
+        #expect(SlashCommand("/model claude-sonnet-4-5") == .model(["claude-sonnet-4-5"]))
         #expect(SlashCommand("/help\n") == .help)
         #expect(SlashCommand("/clear\nthen explain the parser") == nil)
         #expect(SlashCommand("/frobnicate") == .unknown("/frobnicate"))
         #expect(SlashCommand("fix /help") == nil)
         #expect(SlashCommand("/usr/bin/env is missing") == nil)
         #expect(SlashCommand("/") == nil)
+    }
+
+    /// `/model` marks the one in use, and switches with an id.
+    @Test func modelListsAndSwitches() {
+        final class Picked: @unchecked Sendable { var values: [String?] = [] }
+        let picked = Picked()
+        let session = ChatSession(
+            header: SessionHeader(model: "b", directory: "~"),
+            send: { _ in AsyncThrowingStream { $0.finish() } },
+            models: { ModelChoices(ids: ["a", "b"], current: "b") },
+            selectModel: { picked.values.append($0); return ["· model: \($0 ?? "the provider's choice")"] }
+        )
+
+        let list: [Block] = SlashCommand.model([]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(list.first == .note("  a"))
+        #expect(list.dropFirst().first == .note("* b"))
+
+        let switched: [Block] = SlashCommand.model(["c"]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(switched == [.note("· model: c")])
+        let back: [Block] = SlashCommand.model(["default"]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(back == [.note("· model: the provider's choice")])
+        #expect(picked.values == ["c", nil])
+    }
+
+    @Test func modelSaysWhyThereIsNoList() {
+        let session = ChatSession(
+            header: SessionHeader(model: "b", directory: "~"),
+            send: { _ in AsyncThrowingStream { $0.finish() } },
+            models: { ModelChoices(current: "b", problem: "still asking the provider for its models") },
+            selectModel: { _ in [] }
+        )
+        let blocks = SlashCommand.model([]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(blocks == [.note("still asking the provider for its models"), .note("now: b")])
+    }
+
+    @Test func modelWithoutASelectHookSaysSo() {
+        let session = ChatSession(header: SessionHeader(directory: "~"), send: { _ in AsyncThrowingStream { $0.finish() } })
+        let blocks = SlashCommand.model(["x"]).perform(stats: SessionStats(), session: session, busy: false).blocks
+        #expect(blocks == [.note("this session can't switch models")])
     }
 
     @Test func clearResetsTheSessionUnlessARunIsBusy() {

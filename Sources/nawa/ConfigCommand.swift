@@ -3,47 +3,55 @@ import AgentTUI
 import Foundation
 
 /// `nawa config` — interactively configure a provider (OpenAI-compatible or
-/// Anthropic) for the current directory and persist it to the default config location.
+/// Anthropic) and persist it to the default config location.
 ///
-/// ```
+/// ```text
 /// nawa config              # add a provider: API → base URL → API key → pick a model → name
-/// nawa config list         # show the providers configured for this directory
-/// nawa config use <name>   # switch the active provider for this directory
+/// nawa config list         # show the providers configured for this directory or globally
+/// nawa config use <name>   # switch the active provider
 /// nawa config remove <name>
-/// nawa config settings     # list this directory's settings (also /config in the repl)
+/// nawa config settings     # list the settings (also /config in the repl)
 /// nawa config set <key> <value>
 /// nawa config unset <key>
 /// ```
+///
+/// `--global` (before or after the command) writes to the global layer that
+/// every directory without its own uses; without it a change goes to the
+/// current directory, as it always has.
 enum ConfigCommand {
     static func run(arguments: [String]) async throws {
         let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let location = AgentConfigStore.defaultLocation()
+        let (arguments, scope) = splitScope(arguments)
 
         switch arguments.first {
         case nil, "add":
             // The questions are asked without holding the store's lock (they
             // can take minutes); only the final change is made under it.
-            let provider = try await askForProvider(existing: try AgentConfigStore.load(from: location), directory: directory)
+            let chosen = try await askForScope(scope)
+            let provider = try await askForProvider(
+                existing: try AgentConfigStore.load(from: location), directory: directory, scope: chosen
+            )
             try AgentConfigStore.modify(at: location) { store in
-                store.addProvider(provider, for: directory, activate: true)
+                store.addProvider(provider, for: chosen, directory: directory, activate: true)
             }
-            print("Saved to \(location.path)")
+            print(chosen == .global ? "Saved to \(location.path) (global: every directory)" : "Saved to \(location.path)")
         case "list":
             list(try AgentConfigStore.load(from: location), directory: directory, location: location)
         case "use":
             guard arguments.count > 1 else { throw UsageError("config use needs a provider name\n" + usage) }
             try AgentConfigStore.modify(at: location) { store in
-                try store.activateProvider(named: arguments[1], for: directory)
+                try store.activateProvider(named: arguments[1], at: scope, directory: directory)
             }
-            print("Active provider for \(directory.path) is now \"\(arguments[1])\".")
+            print("Active provider for \(scopeDescription(scope, directory)) is now \"\(arguments[1])\".")
         case "remove":
             guard arguments.count > 1 else { throw UsageError("config remove needs a provider name\n" + usage) }
             try AgentConfigStore.modify(at: location) { store in
-                try store.removeProvider(named: arguments[1], for: directory)
+                try store.removeProvider(named: arguments[1], at: scope, directory: directory)
             }
-            print("Removed provider \"\(arguments[1])\" from \(directory.path).")
-        case "settings", "set", "unset":
-            for line in try Settings.command(arguments, directory: directory, location: location) { print(line) }
+            print("Removed provider \"\(arguments[1])\" from \(scopeDescription(scope, directory)).")
+        case "settings", "set", "unset", "get":
+            for line in try Settings.command(arguments, scope: scope, directory: directory, location: location) { print(line) }
         case "help", "--help", "-h":
             print(usage)
         default:
@@ -51,23 +59,57 @@ enum ConfigCommand {
         }
     }
 
+    /// `--global` anywhere in the words selects the global layer and is taken
+    /// out, so every subcommand reads it in one place.
+    static func splitScope(_ arguments: [String]) -> (arguments: [String], scope: ConfigScope) {
+        let isGlobal = arguments.contains("--global")
+        return (arguments.filter { $0 != "--global" }, ConfigScope(global: isGlobal))
+    }
+
+    /// `this directory (/Users/me/app)` or `the global layer`.
+    static func scopeDescription(_ scope: ConfigScope, _ directory: URL) -> String {
+        scope == .global ? ConfigScope.globalName : "\(directory.path)"
+    }
+
     static let usage = """
-        Usage: nawa config [add|list|use <name>|remove <name>|settings|set <key> <value>|unset <key>]
-          add            — (default) interactively add a provider for the current directory
-          list           — show the providers configured for the current directory
-          use <name>     — make <name> the active provider for the current directory
-          remove <name>  — delete <name> from the current directory's configuration
-          settings       — list the current directory's settings (in the repl: /config)
-          set <key> <value> / unset <key> — change one; saved for the current directory
+        Usage: nawa config [add|list|use <name>|remove <name>|settings|get <key>|set <key> <value>|unset <key>] [--global]
+          add            — (default) interactively add a provider
+          list           — show the providers and the settings
+          use <name>     — make <name> the active provider
+          remove <name>  — delete <name>
+          settings       — list the settings (in the repl: /config)
+          set <key> <value> / unset <key> — change one of them
+          --global       — write to the global layer, which every directory without
+                           its own providers or settings uses; without it a change is
+                           saved for the current directory only
         """
 
     // MARK: add
 
+    /// Which layer `add` writes to: `--global` decides it; otherwise ask when
+    /// someone is there to answer (and this directory has nothing saved yet,
+    /// so there is something to inherit), defaulting to the directory.
+    static func askForScope(_ requested: ConfigScope) async throws -> ConfigScope {
+        guard requested == .directory, terminalIsInteractive() else { return requested }
+        let answer = try Prompt.line(
+            "Save this provider to (directory/global)", default: "directory"
+        ).lowercased()
+        switch answer {
+        case "global", "g", "all": return .global
+        case "directory", "d", "local", "here": return .directory
+        default: throw UsageError("expected \"directory\" or \"global\", not \"\(answer)\"")
+        }
+    }
+
+    static func terminalIsInteractive() -> Bool {
+        isatty(FileHandle.standardInput.fileDescriptor) == 1
+    }
+
     /// Asks for one provider; `existing` is the store as it was before the
-    /// questions, for the names already taken.
-    static func askForProvider(existing store: AgentConfigStore, directory: URL) async throws -> ProviderConfig {
-        let existing = store.gatewayConfig(for: directory)
-        print("Configuring a provider for \(directory.path)")
+    /// questions, for the names already taken at `scope`.
+    static func askForProvider(existing store: AgentConfigStore, directory: URL, scope: ConfigScope = .directory) async throws -> ProviderConfig {
+        let existing = store.layerConfig(for: scope, directory: directory)
+        print("Configuring a provider for \(scopeDescription(scope, directory))")
         if let existing, !existing.providers.isEmpty {
             let names = existing.providers.map(\.name).joined(separator: ", ")
             print("Already configured here: \(names) (active: \(existing.activeProvider ?? "none"))")
@@ -244,22 +286,34 @@ enum ConfigCommand {
 
     // MARK: list
 
-    /// The directory's providers, then its settings.
+    /// The directory's providers, then the global layer's, then the settings.
     static func list(_ store: AgentConfigStore, directory: URL, location: URL) {
-        if let config = store.gatewayConfig(for: directory), !config.providers.isEmpty {
+        let own = store.layerConfig(for: .directory, directory: directory)
+        if let own {
             print("Providers for \(directory.path) (\(location.path)):")
-            for provider in config.providers {
-                let marker = provider.name == config.activeProvider ? "*" : " "
-                let key = keyLabel(provider)
-                let api = (provider.api ?? .openAI).rawValue
-                print("  \(marker) \(provider.name)  \(api)  \(provider.baseURL.absoluteString)  model=\(provider.model ?? "auto")  key=\(key)")
-            }
+            printProviders(own)
+        } else if store.globalConfig() != nil {
+            print("No providers configured for \(directory.path): it uses the global layer.")
         } else {
             print("No providers configured for \(directory.path). Run `nawa config` to add one.")
+        }
+        if let global = store.globalConfig() {
+            print()
+            print("Global providers (\(location.path) · every directory that has none of its own):")
+            printProviders(global)
         }
         print()
         let environment = ProcessInfo.processInfo.environment
         for line in Settings.report(store: store, directory: directory, location: location, environment: environment) { print(line) }
+    }
+
+    private static func printProviders(_ config: GatewayConfig) {
+        for provider in config.providers {
+            let marker = provider.name == config.activeProvider ? "*" : " "
+            let key = keyLabel(provider)
+            let api = (provider.api ?? .openAI).rawValue
+            print("  \(marker) \(provider.name)  \(api)  \(provider.baseURL.absoluteString)  model=\(provider.model ?? "auto")  key=\(key)")
+        }
     }
 
     /// How a provider authenticates, without showing a stored secret.

@@ -51,6 +51,57 @@ import Testing
         #expect(config.activeProvider == "local")
     }
 
+    /// The global layer is what a directory without its own providers runs.
+    @Test func aDirectoryWithoutProvidersUsesTheGlobalLayer() throws {
+        let directory = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let location = directory.appendingPathComponent("config.json")
+        let global = ProviderConfig(name: "shared", api: .anthropic, baseURL: URL(string: "https://api.anthropic.com")!, model: "claude-sonnet-4-5")
+        try AgentConfigStore.modify(at: location) { $0.addProvider(global, for: ConfigScope.global, directory: directory) }
+
+        let config = try AgentCLI.gatewayConfig(directory: directory, environment: bareEnvironment(directory, [:]))
+
+        #expect(config.activeProvider == "shared")
+        #expect(config.providers.first?.model == "claude-sonnet-4-5")
+    }
+
+    /// A directory that saved providers keeps them, even when a `Gateways.json`
+    /// and a bare key sit beside it, and even when the global layer exists.
+    @Test func aDirectorysOwnProvidersWinOverGatewaysJSON() throws {
+        let directory = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let location = directory.appendingPathComponent("config.json")
+        try Data(#"{"providers": [{"name": "local", "baseURL": "http://localhost:11434/v1"}]}"#.utf8)
+            .write(to: directory.appendingPathComponent("Gateways.json"))
+        try AgentConfigStore.modify(at: location) {
+            $0.addProvider(ProviderConfig(name: "shared", baseURL: URL(string: "https://shared.example.com/v1")!), for: ConfigScope.global, directory: directory)
+            $0.addProvider(ProviderConfig(name: "mine", baseURL: URL(string: "https://mine.example.com/v1")!), for: directory)
+        }
+
+        let config = try AgentCLI.gatewayConfig(
+            directory: directory, environment: bareEnvironment(directory, ["OPENAI_API_KEY": "sk-bare"])
+        )
+
+        #expect(config.providers.map(\.name) == ["mine"])
+    }
+
+    /// The global layer comes after `Gateways.json`: a file in the project
+    /// still describes that project.
+    @Test func gatewaysJSONStillWinsOverTheGlobalLayer() throws {
+        let directory = try scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let location = directory.appendingPathComponent("config.json")
+        try Data(#"{"providers": [{"name": "local", "baseURL": "http://localhost:11434/v1"}]}"#.utf8)
+            .write(to: directory.appendingPathComponent("Gateways.json"))
+        try AgentConfigStore.modify(at: location) {
+            $0.addProvider(ProviderConfig(name: "shared", baseURL: URL(string: "https://shared.example.com/v1")!), for: ConfigScope.global, directory: directory)
+        }
+
+        let config = try AgentCLI.gatewayConfig(directory: directory, environment: bareEnvironment(directory, [:]))
+
+        #expect(config.providers.map(\.name) == ["local"])
+    }
+
     @Test func sessionsInOneDirectoryShareAGatewayUntilItsConfigChanges() throws {
         let directory = try scratch()
         defer { try? FileManager.default.removeItem(at: directory) }

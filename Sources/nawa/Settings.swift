@@ -97,6 +97,9 @@ enum Settings {
             Setting("fallback_model", "NAWA_FALLBACK_MODEL", field: \.loop.fallbackModel, parse: parseText, show: { $0 },
                     defaultValue: "the provider's recommendation", takesEffect: .now,
                     summary: "model to retry on when the model declines a prompt (same provider)"),
+            Setting("model", "NAWA_MODEL", field: \.loop.model, parse: parseText, show: { $0 },
+                    defaultValue: "the provider's", takesEffect: .now,
+                    summary: "the model to talk to (/model in the repl lists what the provider offers)"),
             Setting("effort", "NAWA_EFFORT", field: \.loop.effort, parse: parseEffort, show: { $0 },
                     defaultValue: "the provider's", takesEffect: .now,
                     summary: "how hard the model thinks: low, medium, high, … (words depend on the provider)"),
@@ -127,15 +130,16 @@ enum Settings {
 
     // MARK: What a session runs with
 
-    /// `directory`'s saved settings, with any set environment variable
-    /// winning over its saved value. Silent: a variable that doesn't parse
-    /// is left out, and `environmentProblems` says so once at startup.
+    /// `directory`'s settings with any set environment variable winning over
+    /// its saved value; the saved value is the directory's own over the
+    /// global layer. Silent: a variable that doesn't parse is left out, and
+    /// `environmentProblems` says so once at startup.
     static func resolved(
         for directory: URL,
         store: AgentConfigStore,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> DirectorySettings {
-        store.settings(for: directory).overlaid(by: fromEnvironment(environment))
+        store.resolvedSettings(for: directory).overlaid(by: fromEnvironment(environment))
     }
 
     /// The same, reading the store from its default location. A store that
@@ -282,15 +286,16 @@ enum Settings {
 
     // MARK: The command
 
-    /// `/config` and `nawa config settings|set|unset`, given the words after
+    /// `/config` and `nawa config settings|get|set|unset`, given the words after
     /// the command. Returns the lines to show; throws `UsageError` for
     /// words it can't use, and the store's error when it can't be read or
-    /// written. Saves to the store at `location`; the caller applies what
-    /// takes effect now. `inSession` is true for `/config`, whose session
-    /// applies changes at once; from the command line they reach new
-    /// sessions only.
+    /// written. Saves to the store at `location`, at `scope` (the directory
+    /// by default); the caller applies what takes effect now. `inSession` is
+    /// true for `/config`, whose session applies changes at once; from the
+    /// command line they reach new sessions only.
     static func command(
         _ arguments: [String],
+        scope: ConfigScope = .directory,
         directory: URL,
         location: URL = AgentConfigStore.defaultLocation(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -304,18 +309,18 @@ enum Settings {
             guard arguments.count >= 3 else { throw UsageError("usage: set <key> <value>") }
             let setting = try existingSetting(arguments[1])
             let text = arguments.dropFirst(2).joined(separator: " ")
-            let store = try AgentConfigStore.modify(at: location) { store in
-                var changed = store.settings(for: directory)
+            let store = try AgentConfigStore.modify(at: location) { store -> AgentConfigStore in
                 do {
-                    try setting.set(&changed, text, directory)
+                    try store.updateSettings(for: scope, directory: directory) {
+                        try setting.set(&$0, text, directory)
+                    }
                 } catch let error as SettingError {
                     throw UsageError("\(setting.key) \(error.message)")
                 }
-                store.updateSettings(for: directory) { $0 = changed }
                 return store
             }
-            let value = setting.shown(store.settings(for: directory)) ?? ""
-            var lines = confirmation(setting, "= \(value)", environment: environment, inSession: inSession)
+            let value = setting.shown(store.resolvedSettings(for: directory)) ?? ""
+            var lines = confirmation(setting, "= \(value)", scope: scope, environment: environment, inSession: inSession)
             let problem = Self.problem(with: resolved(for: directory, store: store, environment: environment))
             if let problem { lines.append("note: \(problem)") }
             return lines
@@ -323,15 +328,27 @@ enum Settings {
             guard arguments.count == 2 else { throw UsageError("usage: get <key>") }
             let setting = try existingSetting(arguments[1])
             let store = try AgentConfigStore.load(from: location)
-            let value = describe(setting, saved: store.settings(for: directory), fromEnvironment: fromEnvironment(environment))
+            let value = describe(
+                setting,
+                own: store.settings(for: directory),
+                global: store.globalSettings ?? DirectorySettings(),
+                fromEnvironment: fromEnvironment(environment)
+            )
             return ["\(setting.key): \(value) · \(setting.summary)"]
         case "unset":
             guard arguments.count == 2 else { throw UsageError("usage: unset <key>") }
             let setting = try existingSetting(arguments[1])
             try AgentConfigStore.modify(at: location) { store in
-                store.updateSettings(for: directory) { setting.unset(&$0) }
+                store.updateSettings(for: scope, directory: directory) { setting.unset(&$0) }
             }
-            return confirmation(setting, "back to its default (\(setting.defaultValue))", environment: environment, inSession: inSession)
+            var lines = confirmation(setting, "back to its default (\(setting.defaultValue))", scope: scope, environment: environment, inSession: inSession)
+            if scope == .global {
+                let own = (try? AgentConfigStore.load(from: location).settings(for: directory)) ?? DirectorySettings()
+                if let shown = setting.shown(own) {
+                    lines.append("note: this directory sets \(setting.key) = \(shown) itself, so it keeps that value")
+                }
+            }
+            return lines
         default:
             throw UsageError("usage: config [settings] | get <key> | set <key> <value> | unset <key>")
         }
@@ -342,10 +359,19 @@ enum Settings {
         return setting
     }
 
-    private static func confirmation(_ setting: Setting, _ change: String, environment: [String: String], inSession: Bool) -> [String] {
+    private static func confirmation(
+        _ setting: Setting,
+        _ change: String,
+        scope: ConfigScope,
+        environment: [String: String],
+        inSession: Bool
+    ) -> [String] {
         let isLive = inSession || setting.takesEffect != .now
         let when = isLive ? setting.takesEffect.rawValue : "in new sessions (a running repl: on /clear, or set it there with /config)"
         var lines = ["\(setting.key) \(change); takes effect \(when)"]
+        if scope == .global {
+            lines.append("saved in the global layer: this changes every directory that doesn't set \(setting.key) itself")
+        }
         if let overriding = environment[setting.environmentName] {
             lines.append("note: \(setting.environmentName)=\(overriding) is set in the environment and wins over the saved value")
         }
@@ -354,24 +380,51 @@ enum Settings {
 
     /// One line per setting: its value and where that comes from.
     static func report(store: AgentConfigStore, directory: URL, location: URL, environment: [String: String]) -> [String] {
-        let saved = store.settings(for: directory)
+        let own = store.settings(for: directory)
+        let global = store.globalSettings ?? DirectorySettings()
         let fromEnvironment = fromEnvironment(environment)
         let width = all.map(\.key.count).max() ?? 0
         var lines = ["settings for \(directory.path) (saved in \(location.path)):"]
+        lines.append("  " + scopeSummary(store: store, directory: directory))
         for setting in all {
-            let value = describe(setting, saved: saved, fromEnvironment: fromEnvironment)
+            let value = describe(setting, own: own, global: global, fromEnvironment: fromEnvironment)
             let key = setting.key.padding(toLength: width, withPad: " ", startingAt: 0)
             lines.append("  \(key)  \(value) · \(setting.summary)")
         }
-        lines.append("change one with: set <key> <value> · unset <key>")
+        lines.append("change one with: set <key> <value> · unset <key> · add --global to change it for every directory")
         return lines
     }
 
+    /// What the two layers hold, above the settings: if a directory inherits
+    /// nothing, saying so would be noise.
+    private static func scopeSummary(store: AgentConfigStore, directory: URL) -> String {
+        var parts: [String] = []
+        let ownProviders = store.layerConfig(for: .directory, directory: directory)?.providers.count ?? 0
+        let globalProviders = store.globalConfig()?.providers.count ?? 0
+        if ownProviders > 0 || globalProviders > 0 {
+            var providers = ownProviders > 0
+                ? "\(ownProviders) from this directory"
+                : "\(globalProviders) from the global layer"
+            if ownProviders > 0, globalProviders > 0 { providers += " (\(globalProviders) global)" }
+            parts.append("providers: \(providers)")
+        }
+        let hasGlobalSettings = store.globalSettings != nil
+        if hasGlobalSettings { parts.append("settings: this directory over the global layer") }
+        return parts.isEmpty ? "nothing saved yet: everything runs on its default" : parts.joined(separator: " · ")
+    }
+
     /// A setting's value and where it comes from: the environment wins over
-    /// the saved value, which wins over the default.
-    private static func describe(_ setting: Setting, saved: DirectorySettings, fromEnvironment: DirectorySettings) -> String {
+    /// the directory's own value, which wins over the global layer, which
+    /// wins over the default.
+    private static func describe(
+        _ setting: Setting,
+        own: DirectorySettings,
+        global: DirectorySettings,
+        fromEnvironment: DirectorySettings
+    ) -> String {
         if let shown = setting.shown(fromEnvironment) { return "\(shown) (from \(setting.environmentName))" }
-        if let shown = setting.shown(saved) { return "\(shown) (saved)" }
+        if let shown = setting.shown(own) { return "\(shown) (saved)" }
+        if let shown = setting.shown(global) { return "\(shown) (global)" }
         return "\(setting.defaultValue) (default)"
     }
 }

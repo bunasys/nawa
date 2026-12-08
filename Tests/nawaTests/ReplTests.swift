@@ -1,4 +1,6 @@
 import AgentCore
+import AgentLoop
+@testable import AgentGateway
 import Foundation
 import Testing
 @testable import nawa
@@ -20,5 +22,41 @@ import Testing
         #expect(AgentCLI.displayPath(URL(fileURLWithPath: "/tmp/x")) == "/tmp/x")
         // A sibling that merely starts with the same characters is not under home.
         #expect(AgentCLI.displayPath(URL(fileURLWithPath: home.path + "x/y")) == home.path + "x/y")
+    }
+
+    /// `/model <id>` saves the setting for that directory, moves the running
+    /// loop at once, and notes what now runs; `/model default` (nil) clears
+    /// both.
+    @Test func selectingAModelSavesItAndMovesTheRunningLoop() throws {
+        let directory = try scratchDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let location = directory.appendingPathComponent("config.json")
+        let gateway = Gateway(providers: [
+            ProviderConfig(
+                name: "test",
+                baseURL: URL(string: "http://127.0.0.1:1/v1")!,
+                model: "provider-choice"
+            )
+        ])
+        let loop = AgentLoop(gateway: RecordingModel(), tools: ToolRegistry())
+
+        func saved() throws -> String? {
+            try AgentConfigStore.load(from: location).settings(for: directory).loop.model
+        }
+
+        let lines = AgentCLI.selectModel(
+            "chosen", directory: directory, loop: loop, gateway: gateway, location: location
+        )
+
+        #expect(lines == ["· model: chosen · effort: the provider's"])
+        #expect(loop.model == "chosen")
+        #expect(try saved() == "chosen")
+
+        _ = AgentCLI.selectModel(
+            nil, directory: directory, loop: loop, gateway: gateway, location: location
+        )
+
+        #expect(loop.model == nil)
+        #expect(try saved() == nil)
     }
 }

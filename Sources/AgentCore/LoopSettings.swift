@@ -47,6 +47,12 @@ public struct LoopSettings: Codable, Sendable, Equatable {
     /// place of the provider's own `reasoningEffort`. Which words a model
     /// accepts depends on its provider.
     public var effort: String?
+    /// The model to talk to, in place of the provider's own. Read by the
+    /// program that builds the loop (the repl's `makeLoop`, `/model`, Waku's
+    /// `--model`): `LoopOptions.applying` doesn't set it, because the model
+    /// belongs to the `AgentLoop` and not to an option, and a server's
+    /// settings shouldn't silently pin a model on an ACP session.
+    public var model: String?
 
     public init(
         compactAt: Int? = nil,
@@ -56,7 +62,8 @@ public struct LoopSettings: Codable, Sendable, Equatable {
         maxBudgetUSD: Double? = nil,
         fallbackModel: String? = nil,
         stream: Bool? = nil,
-        effort: String? = nil
+        effort: String? = nil,
+        model: String? = nil
     ) {
         self.compactAt = compactAt
         self.helperModel = helperModel
@@ -66,6 +73,7 @@ public struct LoopSettings: Codable, Sendable, Equatable {
         self.fallbackModel = fallbackModel
         self.stream = stream
         self.effort = effort
+        self.model = model
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -77,6 +85,7 @@ public struct LoopSettings: Codable, Sendable, Equatable {
         case fallbackModel = "fallback_model"
         case stream
         case effort
+        case model
     }
 
     /// These settings with every field `other` sets replacing this one's.
@@ -89,7 +98,8 @@ public struct LoopSettings: Codable, Sendable, Equatable {
             maxBudgetUSD: other.maxBudgetUSD ?? maxBudgetUSD,
             fallbackModel: other.fallbackModel ?? fallbackModel,
             stream: other.stream ?? stream,
-            effort: other.effort ?? effort
+            effort: other.effort ?? effort,
+            model: other.model ?? model
         )
     }
 }

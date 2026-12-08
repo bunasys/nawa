@@ -181,11 +181,16 @@ thing well), Predictable, Idiomatic, Domain-Based, plus Locality of Behavior.
   the editor instead of running them. `InlineScreen` draws each frame as one string
   of relative moves (no alternate screen); `LiveRegion.swift` lays out the
   status line and the prompt box. `SlashCommand` (`/help`, `/clear`,
-  `/cost`, `/tools`, `/config`, `/effort`, `/exit`; only a single line is
-  a command, and extra words after one other than `/config` / `/effort`
-  get a warning) runs the same in both UIs; `/effort high` is `/config set
-  effort high`, `/effort default` unsets it; `/clear` calls
-  `ChatSession.reset`. After a refusal both UIs ask whether to keep the
+  `/cost`, `/tools`, `/config`, `/effort`, `/model`, `/exit`; only a
+  single line is a command, and extra words after one other than
+  `/config` / `/effort` / `/model` get a warning) runs the same in both
+  UIs; `/effort high` is `/config set effort high`, `/effort default`
+  unsets it; `/clear` calls `ChatSession.reset`. `/model` lists the
+  provider's models, switches with an id and goes back with `default`,
+  through the `ChatSession.models` / `selectModel` hooks; a session
+  without them says it can't switch. The listing is fetched in the
+  background, so `/model` never waits on the network. After a refusal
+  both UIs ask whether to keep the
   declined prompt (`DeclinedRequest.swift`). `Terminal` is the only file touching
   termios, ioctl and signals. It restores the terminal on exit,
   SIGTERM/SIGHUP and crash signals (async-signal-safe handlers that then
@@ -360,18 +365,33 @@ NAWA_MODEL=gpt-4o-mini swift run nawa repl
 
 The quickest path is `swift run nawa config` from the project directory: it
 prompts for the API (`openai` or `anthropic`), a base URL and API key, lists the endpoint's models via
-`GET /v1/models`, and saves the chosen provider + model for that directory in
+`GET /v1/models`, and saves the chosen provider + model in
 `~/.config/nawa/config.json` (`$XDG_CONFIG_HOME` / `$NAWA_CONFIG_FILE`
-honoured). Several providers can be saved per directory; `nawa config list`,
-`nawa config use <name>`, and `nawa config remove <name>` manage them.
+honoured) — for that directory, or with `--global` for every directory
+(`nawa config --global add`). Several providers can be saved per layer;
+`nawa config list`, `nawa config use <name>`, and `nawa config remove <name>`
+manage them, and each takes `--global`.
 `serve` / `acp` / `repl` read that file for the current directory (ACP: the
 session's `cwd`) unless `NAWA_GATEWAY_URL` is set (`NAWA_GATEWAY_API=anthropic`
 selects the Anthropic wire API for that override; without a URL it means
-`https://api.anthropic.com` with `ANTHROPIC_API_KEY`). `Gateways.json` is
+`https://api.anthropic.com` with `ANTHROPIC_API_KEY`). A directory that saved
+no providers of its own uses the global layer, so `nawa config --global add`
+once is enough to start in any new project; a directory with providers of
+its own replaces them whole, except that a provider with the same name and
+no `apiKey` of its own takes the global one's key and auth
+(`GatewayConfig.inheriting(credentialsFrom:)` — "same endpoint, this
+project's key"). `Gateways.json` is
 read from the session's directory. `serve` / `acp` keep one `Gateway` per
 directory for the process (`GatewayCache`), so sessions share failover
 cooldowns and discovered models; it is rebuilt when the directory's
 config changes.
+
+The repl's `/model` lists what the provider advertises (fetched once in the
+background when the conversation starts, `ModelList`), `* ` on the model in
+use; `/model <id>` saves the `model` setting for the directory, applies it to
+the running loop at once and prints the note line; `/model default` goes back
+to the provider's own choice. Typing an id the provider didn't list still
+works.
 
 Providers can also be configured in code through `ProviderConfig` + `Gateway`:
 multiple OpenAI-compatible endpoints (OpenAI, Azure, Ollama, vLLM, LiteLLM,
@@ -397,7 +417,9 @@ another model:
   the field gets one retry without it.
 - Otherwise the loop retries once per run on the `fallback_model` setting
   (`LoopOptions.fallbackModel`), or on the provider's
-  `recommended_model`, and the conversation stays on that model.
+  `recommended_model`, and the conversation stays on that model —
+  `removeDeclinedRequest` puts it back to the one the session was on
+  (`AgentLoop.model`, the `model` setting's value).
   `reasoning_extraction` refusals are not retried: the prompt needs rewording.
 No answer ends the run as `AgentResultKind.refused` (ACP: `refusal`).
 `AgentResult.refusal` marks a run that had one; the repl then asks to keep
@@ -451,9 +473,13 @@ Settings are typed. Two layers:
   published contract. Codable, fixed snake_case keys (`compact_at`,
   `helper_model`, `price` as `{input_per_million, output_per_million}`,
   `helper_price`, `max_budget_usd`, `fallback_model`, `stream`,
-    `effort`), every field optional. `effort` is sent with each turn of
+    `effort`, `model`), every field optional. `effort` is sent with each turn of
     the session's model in place of the provider's `reasoningEffort`
-    (summaries and helper sub-agents keep the provider's).
+    (summaries and helper sub-agents keep the provider's). `model` is not
+    an option: the program that builds the loop sets `AgentLoop.model` from
+    it (repl, `/model`, Waku's `--model`), so `serve` / `acp` never pin a
+    model on a session — ACP clients keep choosing it with
+    `session/set_model`.
   - `LoopOptions.applying(_:)` (`AgentLoop`) puts them over options built
     in code, which is how a library user (Hafez) takes settings a server
     sends.
@@ -464,17 +490,30 @@ Settings are typed. Two layers:
   and `session_idle_minutes`. In the file the fields sit flat, not
   nested.
 
+Both layers live in the one `config.json`: `settings` per directory and
+`globalSettings` for every directory (`AgentConfigStore.resolvedSettings(for:)`
+lays the directory's over the global one, so a directory sets what it needs
+and inherits the rest). Precedence is **environment → directory → global →
+default**, and `Settings.report` / `describe` say where each value came from
+(`(from NAWA_X)`, `(saved)`, `(global)`, `(default)`).
+
 The CLI side (`Sources/nawa/Settings.swift`):
 - **Changing settings:** `/config` in the repl (and `/effort` for the
-  `effort` setting) and `nawa config settings|get|set|unset`. Every write
+  `effort` setting, `/model` for `model`) and `nawa config
+  settings|get|set|unset`. Every write
   goes through `AgentConfigStore.modify(at:)`, which locks
   `config.json.lock`; `save` writes a 0600 temp file and renames it. A
   relative `sessions_dir` is saved absolute.
+- **Which layer:** `ConfigScope` (`--global`, stripped from the words once
+  in `ConfigCommand.splitScope` so every subcommand and `/config` read it
+  the same way). Without it a change is saved for the current directory;
+  with it, for every directory, and the confirmation says so. A directory
+  with its own providers replaces the global ones whole.
 - **What a person types:** each `Setting` maps the typed text (`200k`,
   `3,15`, `on`) to one `DirectorySettings` field through a key path, and
   shows it back.
 - **The environment:** each setting also reads its `NAWA_*` variable,
-  which wins over the saved value; variables that don't parse are
+  which wins over both saved layers; variables that don't parse are
   reported once at startup (`Settings.environmentProblems`), and
   resolving settings is silent. `Settings.resolved(for:)` gives the
   result. The libraries read no `NAWA_*` variables for these: callers
@@ -483,7 +522,9 @@ The CLI side (`Sources/nawa/Settings.swift`):
   options (`defaultLoopOptions(settings:)`) and system prompt from its
   directory's settings.
 - **While the repl runs:** `/config set` replaces the running
-  `AgentLoop.options` (settable, behind its own lock). Skills settings
+  `AgentLoop.options` (settable, behind its own lock) and `/model` sets
+  `AgentLoop.model`; both print the one note line saying what the session
+  runs now (`runningNote`: model and effort). Skills settings
   apply on `/clear`; `sessions*` the next time nawa starts.
 - **Adding one:** add the field to `LoopSettings` (if the loop uses it)
   or `DirectorySettings`, and a `Setting` to `Settings.all`. Don't add a
