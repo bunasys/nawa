@@ -205,6 +205,50 @@ struct AgentConfigStoreTests {
         #expect(resolved.providers[1].apiKey == nil)
     }
 
+    @Test func inheritanceRequiresTheSameEndpointNotJustTheName() throws {
+        var global = GatewayConfig()
+        global.providers = [ProviderConfig(
+            name: "anthropic", api: .anthropic,
+            baseURL: URL(string: "https://api.anthropic.com")!, apiKey: "env:COMPANY_KEY"
+        )]
+
+        // Same name, different host: a key minted for api.anthropic.com must
+        // not travel to a proxy that borrowed the name.
+        var own = GatewayConfig()
+        own.providers = [ProviderConfig(
+            name: "anthropic", api: .anthropic,
+            baseURL: URL(string: "https://anthropic-proxy.internal")!
+        )]
+        #expect(own.inheriting(credentialsFrom: global).providers[0].apiKey == nil)
+
+        // Same name, different wire API: also different endpoints.
+        var crossAPI = GatewayConfig()
+        crossAPI.providers = [ProviderConfig(
+            name: "anthropic", api: .openAI, baseURL: URL(string: "https://api.anthropic.com/v1")!
+        )]
+        #expect(crossAPI.inheriting(credentialsFrom: global).providers[0].apiKey == nil)
+
+        // A trailing slash is not a different host.
+        var slashed = GatewayConfig()
+        slashed.providers = [ProviderConfig(
+            name: "anthropic", api: .anthropic,
+            baseURL: URL(string: "https://api.anthropic.com/")!
+        )]
+        #expect(slashed.inheriting(credentialsFrom: global).providers[0].apiKey == "env:COMPANY_KEY")
+
+        // An OpenAI provider that leaves `api` nil still matches one that says
+        // `.openAI`: nil has always meant OpenAI.
+        var openGlobal = GatewayConfig()
+        openGlobal.providers = [ProviderConfig(
+            name: "o", baseURL: URL(string: "https://api.openai.com/v1")!, apiKey: "env:KEY"
+        )]
+        var openOwn = GatewayConfig()
+        openOwn.providers = [ProviderConfig(
+            name: "o", api: .openAI, baseURL: URL(string: "https://api.openai.com/v1")!
+        )]
+        #expect(openOwn.inheriting(credentialsFrom: openGlobal).providers[0].apiKey == "env:KEY")
+    }
+
     @Test func settingsAreTheDirectorysOverTheGlobalLayers() throws {
         let dir = try directory()
         let other = try directory()

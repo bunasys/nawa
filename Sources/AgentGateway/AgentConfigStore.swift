@@ -371,10 +371,14 @@ public enum ResolvedScope: Sendable, Equatable {
 
 extension GatewayConfig {
     /// This (a directory's) config with the credentials a global provider of
-    /// the same name supplies where this one has none: the API key, and the
-    /// auth that goes with it (workspace, workload identity). That is how
-    /// "the same endpoint, this project's key" is written down without
-    /// duplicating the key.
+    /// the same name *and endpoint* supplies where this one has none: the API
+    /// key, and the auth that goes with it (workspace, workload identity).
+    /// That is how "the same endpoint, this project's key" is written down
+    /// without duplicating the key.
+    ///
+    /// The endpoint has to match as well as the name: a directory that names
+    /// its provider as casually as the global layer does (both "anthropic")
+    /// must not be handed a key minted for a different host.
     ///
     /// Only fields a directory provider left nil are taken: it never loosens
     /// or replaces what the directory itself set. A global provider it
@@ -383,7 +387,9 @@ extension GatewayConfig {
         guard let global, !global.providers.isEmpty else { return self }
         var resolved = self
         resolved.providers = providers.map { provider in
-            guard let source = global.providers.first(where: { $0.name == provider.name }) else { return provider }
+            guard let source = global.providers.first(where: { $0.isSameEndpoint(as: provider) }) else {
+                return provider
+            }
             var provider = provider
             provider.apiKey = provider.apiKey ?? source.apiKey
             provider.workspaceID = provider.workspaceID ?? source.workspaceID
@@ -391,6 +397,27 @@ extension GatewayConfig {
             return provider
         }
         return resolved
+    }
+}
+
+extension ProviderConfig {
+    /// Whether this provider and `other` name the same endpoint: same name,
+    /// same wire API, same base URL. `api: nil` means OpenAI, so it matches a
+    /// provider that says so explicitly; a trailing slash is not a different
+    /// host.
+    func isSameEndpoint(as other: ProviderConfig) -> Bool {
+        name == other.name
+            && (api ?? .openAI) == (other.api ?? .openAI)
+            && baseURL.absoluteString.trimmingTrailingSlashes
+                == other.baseURL.absoluteString.trimmingTrailingSlashes
+    }
+}
+
+extension String {
+    var trimmingTrailingSlashes: String {
+        var trimmed = self
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        return trimmed
     }
 }
 

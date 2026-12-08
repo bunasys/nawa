@@ -608,11 +608,16 @@ struct AgentCLI {
                 } catch {
                     return [message(for: error)]
                 }
-                // Apply what takes effect now to the running conversation.
+                // Apply what takes effect now to the running conversation. Only
+                // a change to `model` itself may move the loop's model: `/model`
+                // sets it directly, and letting an unrelated `/effort` re-read
+                // the setting would undo that (and, with NAWA_MODEL set, revert
+                // to the environment's value on any config change).
                 let settings = Settings.resolved(for: directory)
-                let options = defaultLoopOptions(settings: settings.loop)
-                loop.withLock { $0 }.options = options
-                loop.withLock { $0 }.model = settings.loop.model
+                loop.withLock { $0 }.options = defaultLoopOptions(settings: settings.loop)
+                if Self.targetsModel(words) {
+                    loop.withLock { $0 }.model = settings.loop.model
+                }
                 return lines
             },
             models: {
@@ -625,6 +630,13 @@ struct AgentCLI {
             effortNote: { note() }
         )
         try await ChatApp.run(session, mode: mode, maxTurns: start.options.maxTurns)
+    }
+
+    /// Whether these `/config` words change the `model` setting — the only
+    /// case where the running loop's model follows a config change.
+    static func targetsModel(_ words: [String]) -> Bool {
+        guard let verb = words.first, verb == "set" || verb == "unset" else { return false }
+        return words.dropFirst().first == "model"
     }
 
     /// `/model <id>` saves the `model` setting for `directory` (so it survives

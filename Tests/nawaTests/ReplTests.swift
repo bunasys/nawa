@@ -24,6 +24,21 @@ import Testing
         #expect(AgentCLI.displayPath(URL(fileURLWithPath: home.path + "x/y")) == home.path + "x/y")
     }
 
+    /// `/config` only moves the running loop's model when it changed the
+    /// `model` setting. `/model` sets the model directly, so an unrelated
+    /// `/effort` re-reading the setting would undo it — and with `NAWA_MODEL`
+    /// set it would silently revert to the environment's value.
+    @Test func onlyChangingTheModelSettingReReadsTheRunningModel() {
+        #expect(AgentCLI.targetsModel(["set", "model", "gpt-4o"]))
+        #expect(AgentCLI.targetsModel(["unset", "model"]))
+        #expect(!AgentCLI.targetsModel(["set", "effort", "high"]))
+        #expect(!AgentCLI.targetsModel(["unset", "effort"]))
+        #expect(!AgentCLI.targetsModel(["get", "model"]))
+        #expect(!AgentCLI.targetsModel(["settings"]))
+        #expect(!AgentCLI.targetsModel([]))
+        #expect(!AgentCLI.targetsModel(["set"]))
+    }
+
     /// `/model <id>` saves the setting for that directory, moves the running
     /// loop at once, and notes what now runs; `/model default` (nil) clears
     /// both.

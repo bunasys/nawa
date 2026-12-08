@@ -28,9 +28,10 @@ enum ConfigCommand {
         case nil, "add":
             // The questions are asked without holding the store's lock (they
             // can take minutes); only the final change is made under it.
-            let chosen = try await askForScope(scope)
+            let store = try AgentConfigStore.load(from: location)
+            let chosen = try await askForScope(scope, directory: directory, store: store)
             let provider = try await askForProvider(
-                existing: try AgentConfigStore.load(from: location), directory: directory, scope: chosen
+                existing: store, directory: directory, scope: chosen
             )
             try AgentConfigStore.modify(at: location) { store in
                 store.addProvider(provider, for: chosen, directory: directory, activate: true)
@@ -87,10 +88,15 @@ enum ConfigCommand {
     // MARK: add
 
     /// Which layer `add` writes to: `--global` decides it; otherwise ask when
-    /// someone is there to answer (and this directory has nothing saved yet,
-    /// so there is something to inherit), defaulting to the directory.
-    static func askForScope(_ requested: ConfigScope) async throws -> ConfigScope {
-        guard requested == .directory, terminalIsInteractive() else { return requested }
+    /// someone is there to answer and this directory has nothing saved yet —
+    /// with nothing to inherit there is only one sensible answer. A directory
+    /// that already has providers keeps adding to its own layer, so a second
+    /// `add` doesn't interrupt with a question whose answer would displace the
+    /// first.
+    static func askForScope(_ requested: ConfigScope, directory: URL, store: AgentConfigStore) async throws -> ConfigScope {
+        guard requested == .directory, terminalIsInteractive(),
+              store.directoryConfig(for: directory) == nil
+        else { return requested }
         let answer = try Prompt.line(
             "Save this provider to (directory/global)", default: "directory"
         ).lowercased()
